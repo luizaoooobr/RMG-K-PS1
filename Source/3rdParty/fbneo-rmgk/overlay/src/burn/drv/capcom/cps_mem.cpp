@@ -97,6 +97,10 @@ void CpsDoMapObjectBanks(INT32 nBank)
 {
 	nCpsObjectBank = nBank;
 
+	// CPS2+ drivers keep their own 0x700000/0x708000 handlers: remapping the window
+	// here would replace them and stop the object-bank selector from being latched.
+	if (bCpsObjectBankHandlers) return;
+
 	if (nCpsObjectBank) {
 		SekMapMemory(CpsRam708 + 0x8000, 0x708000, 0x709FFF, MAP_RAM);
 		SekMapMemory(CpsRam708 + 0x8000, 0x70A000, 0x70BFFF, MAP_RAM);
@@ -354,6 +358,19 @@ void __fastcall CpsWriteSpriteWord(UINT32 sekAddress, UINT16 wordValue)
 
 // ----------------------------------------------------------------------------
 
+// CPS2 0x700000-0x701fff: write-only window to the displayed object bank
+// (the bank the CPU does not see at 0x708000)
+static void __fastcall CpsObjWindowWriteByte(UINT32 sekAddress, UINT8 byteValue)
+{
+	CpsRam708[(((nCpsObjectBank ^ 1) << 15) + (sekAddress & 0x1FFF)) ^ 1] = byteValue;
+}
+
+static void __fastcall CpsObjWindowWriteWord(UINT32 sekAddress, UINT16 wordValue)
+{
+	UINT16 *Ram = (UINT16*)(CpsRam708 + ((nCpsObjectBank ^ 1) << 15));
+	Ram[(sekAddress & 0x1FFE) >> 1] = BURN_ENDIAN_SWAP_INT16(wordValue);
+}
+
 UINT8 __fastcall haxx0rReadByte(UINT32 sekAddress)
 {
 	sekAddress &= 0xFFFF;
@@ -380,16 +397,20 @@ INT32 CpsMemInit()
 
 	// Map in memory:
 	// 68000 Rom (as seen as is, through read)
-	SekMapMemory(CpsRom, 0, nCpsRomLen - 1, MAP_READ);
+	// CPS2+ 12 MiB hacks request a smaller linear map (e.g. 0x400000) and expose
+	// the extra program ROM through driver-mapped windows at 0xe00000/0x500000.
+	// Mapping the full 12 MiB here would overwrite the CPS2 I/O pages at 0x800000+.
+	UINT32 nRomMapLen = nCpsRomMapLen ? nCpsRomMapLen : nCpsRomLen;
+	SekMapMemory(CpsRom, 0, nRomMapLen - 1, MAP_READ);
 
 	// 68000 Rom (as seen decrypted, through fetch)
 	if (nCpsCodeLen > 0) {
 		// Decoded part (up to nCpsCodeLen)
 		SekMapMemory(CpsCode, 0, nCpsCodeLen - 1, MAP_FETCH);
 	}
-	if (nCpsRomLen > nCpsCodeLen) {
-		// The rest (up to nCpsRomLen)
-		SekMapMemory(CpsRom + nCpsCodeLen, nCpsCodeLen, nCpsRomLen - 1, MAP_FETCH);
+	if (nRomMapLen > nCpsCodeLen) {
+		// The rest (up to nRomMapLen), fetched without decryption
+		SekMapMemory(CpsRom + nCpsCodeLen, nCpsCodeLen, nRomMapLen - 1, MAP_FETCH);
 	}
 
 	if (Cps == 2) {
@@ -403,6 +424,13 @@ INT32 CpsMemInit()
 #else
 		SekMapMemory(CpsRam660, 0x660000, 0x663FFF, MAP_RAM);
 #endif
+
+		if (!bCpsObjectBankHandlers) {
+			// drivers with their own 0x700000 handlers replace handler 4 after this
+			SekMapHandler(4, 0x700000, 0x701FFF, MAP_WRITE);
+			SekSetWriteByteHandler(4, CpsObjWindowWriteByte);
+			SekSetWriteWordHandler(4, CpsObjWindowWriteWord);
+		}
 
 //		SekMapHandler(4, 0x708000, 0x709FFF, MAP_WRITE);
 //		SekMapHandler(4, 0x70A000, 0x70BFFF, MAP_WRITE);
@@ -545,25 +573,24 @@ INT32 CpsAreaScan(INT32 nAction, INT32 *pnMin)
 
 		SCAN_VAR(nCpsCyclesExtra);
 		SCAN_VAR(nCpsObjectBank);
+		CpsRasterScan();
+
+		// latches drawn after the vblank (sprite list, palette DMA, registers): without them the first frame drawn
+		// after a state load, or a redraw, uses the latches of whatever frame ran before the load
+		ScanVar(CpsSavePal, 0x2000, "CpsSavePal");
+		ScanVar(CpsSaveReg[0], 0x100, "CpsSaveReg");
+		if (Cps == 2) ScanVar(CpsSaveFrg[0], 0x20, "CpsSaveFrg");
+		if (CpsObjScan(nAction, "CpsObj")) return 1;
 
 		if (Cps1OverrideLayers) {
 			SCAN_VAR(nCps1Layers);
 			SCAN_VAR(nCps1LayerOffs);
 		}
 
-		CpsRwScan();									// scan cps_rw.cpp stuff
+		// CPS2+ custom games scan extra latched state (object banks, palette).
+		if (CpsMemScanExtraCallbackFunction && CpsMemScanExtraCallbackFunction(nAction, pnMin)) return 1;
 
-		// The CPS-2 display state (latched palette/registers/f-r registers, sprite Z buffer and
-		// sprite lag buffers) is rebuilt incrementally, so it must be part of the state for every
-		// CPS-2 title: a rollback savestate load otherwise restores stale display state and the
-		// next frames draw it, diverging visually from the replayed simulation. xmvsf3v3 used to
-		// be the only title scanning it (via CpsMemScanCallbackFunction). Centralised here so no
-		// driver can omit it.
-		if (Cps == 2) {
-			if (0) {
-				return 1;
-			}
-		}
+		CpsRwScan();									// scan cps_rw.cpp stuff
 
 		if (Cps2Turbo) {
 			BurnSampleScan(nAction, pnMin);
@@ -581,7 +608,8 @@ INT32 CpsAreaScan(INT32 nAction, INT32 *pnMin)
 	}
 
 	if (((Cps == 2) && !Cps2DisableQSnd) || Cps1Qs == 1) {						// Scan QSound chips
-		QsndScan(nAction);
+		if (CpsSoundScanCallbackFunction) CpsSoundScanCallbackFunction(nAction, pnMin);
+		else QsndScan(nAction, 1);
 	} else {											// Scan PSound chips
 		if ((Cps & 1) && !Cps1DisablePSnd) PsndScan(nAction, pnMin);
 	}

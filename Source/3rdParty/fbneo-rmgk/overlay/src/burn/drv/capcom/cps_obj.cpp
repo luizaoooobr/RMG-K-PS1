@@ -46,13 +46,22 @@ static INT32 nZOffset;
 struct ObjFrame {
 	INT32 nShiftX, nShiftY;
 	UINT8* Obj;
+	UINT8* Extra;				// CPS2+ per-sprite object bank bytes
 	INT32 nCount;
 };
 
 static INT32 nFrameCount = 0;
 static struct ObjFrame of[3];
 
+// clear the unused entries, so the buffers saved in states only depend on the active sprites
+static void ObjClearUnused(struct ObjFrame* pof, UINT8* po)
+{
+	memset(po, 0, (nMax - pof->nCount) << 3);
+	if (pof->Extra) memset(pof->Extra + pof->nCount, 0, nCpsObjExtraLen - pof->nCount);
+}
+
 static UINT8 *blendtable;
+static UINT32 nBlendCount = 0x40000;
 
 static void CpsBlendInit()
 {
@@ -84,8 +93,12 @@ static void CpsBlendInit()
 
 	bprintf (PRINT_IMPORTANT, _T("Using sprite blending (.bld) table!\n"));
 
-	blendtable = (UINT8*)BurnMalloc(0x40000); // maximum number of sprites
-	memset (blendtable, 0, 0x40000); // no blend
+	// One entry per 16x16 tile; CPS2+ 12 MiB graphics use tile indices above 0x40000.
+	nBlendCount = (nCpsGfxMask + 1) >> 7;
+	if (nBlendCount < 0x40000) nBlendCount = 0x40000;
+	blendtable = (UINT8*)BurnMalloc(nBlendCount);
+	if (blendtable == NULL) return;
+	memset (blendtable, 0, nBlendCount); // no blend
 
 	char szLine[64];
 
@@ -115,7 +128,7 @@ static void CpsBlendInit()
 		}
 
 		for (k = min; k <= max; k++) {
-			if (k < 0x40000)
+			if (k < nBlendCount)
 				blendtable[k] = table[type&3];
 		}
 	}
@@ -135,8 +148,13 @@ INT32 CpsObjInit()
 
 	nFrameCount = 2;			// CPS2 sprites lagged by 1 frame and double buffered
 								// CPS1 sprites lagged by 1 frame
+	if (Cps1ObjGetCallbackFunction) {
+		nFrameCount = 1;		// bootleg sprite hardware has no buffer
+	}
 
-	ObjMem = (UINT8*)BurnMalloc((nMax << 3) * nFrameCount);
+	// CPS2+ custom games need one extra byte per sprite for the object bank.
+	nObjMemLen = ((nMax << 3) + nCpsObjExtraLen) * nFrameCount;
+	ObjMem = (UINT8*)BurnMalloc(nObjMemLen);
 	if (ObjMem == NULL) {
 		return 1;
 	}
@@ -144,11 +162,12 @@ INT32 CpsObjInit()
 	// Every buffer the states hold must start deterministically, or two instances
 	// boot with different malloc contents and their first saved states diverge
 	// (a rollback checksum desync from the character-select screen onward).
-	if (Cps == 2) memset(ObjMem, 0, (nMax << 3) * nFrameCount);
+	if (Cps == 2) memset(ObjMem, 0, nObjMemLen);
 
 	// Set up the frame buffers
 	for (INT32 i = 0; i < nFrameCount; i++) {
 		of[i].Obj = ObjMem + (nMax << 3) * i;
+		of[i].Extra = nCpsObjExtraLen ? ObjMem + (nMax << 3) * nFrameCount + nCpsObjExtraLen * i : NULL;
 		of[i].nCount = 0;
 		if (Cps == 2) of[i].nShiftX = of[i].nShiftY = 0;
 	}
@@ -171,6 +190,7 @@ INT32 CpsObjExit()
 
 	for (INT32 i = 0; i < nFrameCount; i++) {
 		of[i].Obj = NULL;
+		of[i].Extra = NULL;
 		of[i].nCount = 0;
 	}
 
@@ -178,11 +198,17 @@ INT32 CpsObjExit()
 
 	nFrameCount = 0;
 	nMax = 0;
+	nObjMemLen = 0;
 	
 	Cps1DetectEndSpriteList8000 = 0;
 	
 	Cps1ObjGetCallbackFunction = NULL;
 	Cps1ObjDrawCallbackFunction = NULL;
+	Cps2ObjGetCallbackFunction = NULL;
+	Cps2ObjTileCallbackFunction = NULL;
+	Cps2ObjPaletteCallbackFunction = NULL;
+	bCpsUseParentBlend = 1;
+	nCpsObjExtraLen = 0;
 
 	return 0;
 }
@@ -256,10 +282,13 @@ INT32 CpsObjGet()
 
 		// Okay - this sprite is active:
 		memcpy(po, pg, 8); // copy it over
+		if (Cps2ObjGetCallbackFunction) Cps2ObjGetCallbackFunction(pof->Extra, pof->nCount, i);
 
 		pof->nCount++;
 		po += 8;
 	}
+
+	ObjClearUnused(pof, po);
 
 	nGetNext++;
 	if (nGetNext >= nFrameCount) {
@@ -353,7 +382,7 @@ INT32 Cps1ObjDraw(INT32 nLevelFrom,INT32 nLevelTo)
 				nCpstX=x+(ex<<4);
 				nCpstY=y+(ey<<4);
 				nCpstTile = (n & ~0x0F) + (dy << 4) + ((n + dx) & 0x0F);
-				nCpsBlend = (blendtable) ? blendtable[nCpstTile] : 0;
+				nCpsBlend = (blendtable && nCpstTile < nBlendCount) ? blendtable[nCpstTile] : 0;
 				nCpstTile <<= 7;
 				CpstOneObjDoX[0]();
 				nCpsBlend = 0;
@@ -515,6 +544,10 @@ INT32 Cps2ObjDraw(INT32 nLevelFrom, INT32 nLevelTo)
 
 //				nCpstTile = n + (dy << 4) + dx;								// normal version
 				nCpstTile = (n & ~0x0F) + (dy << 4) + ((n + dx) & 0x0F);	// pgear fix
+				if (Cps2ObjTileCallbackFunction) {
+					INT32 nEntry = ((UINT8*)ps - pof->Obj) >> 3;
+					nCpstTile = Cps2ObjTileCallbackFunction(ps, nCpstTile, pof->Extra, nEntry);
+				}
 				
 				if (Sfa2ObjHack) {
 					// hack to not render blue squares on high score screen after name entry - they should be hidden by priority from what I can see
@@ -523,7 +556,7 @@ INT32 Cps2ObjDraw(INT32 nLevelFrom, INT32 nLevelTo)
 					//if (ps[2] == 0xa410) bprintf(PRINT_NORMAL, _T("%x, %x, %x, %x, %x, %x, %x\n"), nCpstTile, a & 0x1f, nCpstX, nCpstY, v, nLevelFrom, nLevelTo);
 				}
 				
-				nCpsBlend = (blendtable) ? blendtable[nCpstTile] : 0;
+				nCpsBlend = (blendtable && nCpstTile < nBlendCount) ? blendtable[nCpstTile] : 0;
 				nCpstTile <<= 7;						// Find real tile address					
 
 				pCpstOne();
@@ -586,6 +619,8 @@ INT32 FcrashObjGet()
 		po += 8;
 	}
 
+	ObjClearUnused(pof, po);
+
 	nGetNext++;
 	if (nGetNext >= nFrameCount) {
 		nGetNext = 0;
@@ -641,6 +676,8 @@ INT32 KodbObjGet()
 		po += 8;
 	}
 
+	ObjClearUnused(pof, po);
+
 	nGetNext++;
 	if (nGetNext >= nFrameCount) {
 		nGetNext = 0;
@@ -695,6 +732,8 @@ INT32 DinopicObjGet()
 		pof->nCount++;
 		po += 8;
 	}
+
+	ObjClearUnused(pof, po);
 
 	nGetNext++;
 	if (nGetNext >= nFrameCount) {
@@ -757,6 +796,8 @@ INT32 DaimakaibObjGet()
 		po += 8;
 	}
 
+	ObjClearUnused(pof, po);
+
 	nGetNext++;
 	if (nGetNext >= nFrameCount) {
 		nGetNext = 0;
@@ -812,6 +853,8 @@ INT32 WofhObjGet()
 		po += 8;
 	}
 
+	ObjClearUnused(pof, po);
+
 	nGetNext++;
 	if (nGetNext >= nFrameCount) {
 		nGetNext = 0;
@@ -866,6 +909,8 @@ INT32 Sf2mdtObjGet()
 		pof->nCount++;
 		po += 8;
 	}
+
+	ObjClearUnused(pof, po);
 
 	nGetNext++;
 	if (nGetNext >= nFrameCount) {

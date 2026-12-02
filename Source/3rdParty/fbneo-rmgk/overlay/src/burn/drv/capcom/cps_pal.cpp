@@ -40,6 +40,7 @@ INT32 CpsPalExit()
 {
 	BurnFree(CpsPal);
 	BurnFree(CpsPalSrc);
+	CpsPalUpdateCallbackFunction = NULL;
 	return 0;
 }
 
@@ -58,6 +59,8 @@ INT32 CpsPalUpdate(UINT8* pNewPal)
 	
 	for (INT32 nPage = 0; nPage < 6; nPage++) {
 		if (BIT(nCtrl, nPage)) {
+			// CPS2+ custom games remap the palette RAM page before it is converted.
+			if (CpsPalUpdateCallbackFunction) CpsPalUpdateCallbackFunction(nPage, PaletteRAM);
 			for (INT32 Offset = 0; Offset < 0x200; ++Offset) {
 				INT32 Palette = BURN_ENDIAN_SWAP_INT16(*(PaletteRAM++));
 				INT32 r, g, b, Bright;
